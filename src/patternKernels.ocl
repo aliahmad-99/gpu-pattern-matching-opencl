@@ -1,0 +1,333 @@
+// patternKernels.ocl
+//
+//   pmNaive        : SIMT, 1 work-item, 1 offset 
+//   pmConstant     : __constant cached read-only query 
+//   pmLocal        : local memory
+//   pmMultiElem    : multiple elements per work-item
+//   reduceMin*     : parallel reduction, min instead of sum 
+//   pmEarlyExit    : global data shared via atomics, no global sync
+
+
+// Enable hardware-level atomic operations for 32-bit integers, needed for early exit kernel
+#pragma OPENCL EXTENSION cl_khr_global_int32_base_atomics : enable
+//inifnity to compare with distances
+#define BIG_FLOAT 1e30f
+
+// ===============
+// V1 — naive verision
+// one work-item computes one offset, reading the window straight from global
+
+__kernel void pmNaive(
+    __global const float* hA,
+    __global const float* hB,
+    __global const float* qA,
+    __global const float* qB,
+    __global       float* dst,   // dst[i] = D(i)
+    const unsigned int    N,
+    const unsigned int    M)
+{
+    unsigned int i = get_global_id(0);
+    if (i > N - M) return;                       // bound check
+
+    float d = 0.0f;
+    for (unsigned int j = 0; j < M; ++j)
+        d += fabs(hA[i + j] - qA[j]) + fabs(hB[i + j] - qB[j]);
+
+    dst[i] = d;
+}
+
+
+// -==========================
+// V1b — naive with loop unrolling
+// same math as pmNaive but with loop unrolling
+__kernel void pmNaiveUnroll(
+    __global const float* hA,
+    __global const float* hB,
+    __global const float* qA,
+    __global const float* qB,
+    __global       float* dst,
+    const unsigned int    N,
+    const unsigned int    M)
+{
+    unsigned int i = get_global_id(0);
+    if (i > N - M) return;
+
+    float d = 0.0f;
+    // pragma unroll hint for compiler to process 4 iterations per j control loop
+    #pragma unroll 4
+    for (unsigned int j = 0; j < M; ++j)
+        d += fabs(hA[i + j] - qA[j]) + fabs(hB[i + j] - qB[j]);
+
+    dst[i] = d;
+}
+
+
+
+// =================================
+// V2 — query in constant memory
+//try to use constant memory instead of global
+// constant memory is a small dedicated cache optimised where evry thread in a warp reads the same same address
+// when the pattern matches, constant memory is one cycle and broadcasts to all 32 lines simultaneously 
+// constant memory could help if L1 cache is not big enought  to hold data, or poor cache
+
+__kernel void pmConstant(
+    __global const float* hA,
+    __global const float* hB,
+    __constant     float* qA,//constant
+    __constant     float* qB,//constant
+    __global       float* dst,
+    const unsigned int    N,
+    const unsigned int    M)
+{
+    unsigned int i = get_global_id(0);
+    if (i > N - M) return;
+
+    float d = 0.0f;
+    for (unsigned int j = 0; j < M; ++j)
+        d += fabs(hA[i + j] - qA[j]) + fabs(hB[i + j] - qB[j]);
+
+    dst[i] = d;
+}
+
+// ===========================
+// V3 —Local Memory 
+
+
+__kernel void pmLocal(
+    __global const float* hA,
+    __global const float* hB,
+    __constant     float* qA,
+    __constant     float* qB,
+    __global       float* dst,
+    const unsigned int    N,
+    const unsigned int    M,
+    __local        float* tileA,  //local // size = (localSize + M - 1) // count of elements , example: if LS = 4 and M = 3 then indinces is from 0 to (LS-1)+ (M-1) last index
+    __local        float* tileB)                                                             // then count of elements = (LS-1)+(M-1)-0+1= LS+ M-1 ==> how many elements work group overlaps
+{
+    unsigned int lid        = get_local_id(0); //thread index in work-group
+    unsigned int localSize  = get_local_size(0); // work-group size
+    unsigned int groupStart = get_group_id(0) * localSize;  // first offset of this group // group 0 owns 0 ... LS-1, group 1 owns LS ... 2.LS-1 , group3 owns 2.LS .. 3.LS -1
+    unsigned int tileLen    = localSize + M - 1; //tile size in float
+
+    // each work-item loads tileLen/localSize elements (strided)
+    for (unsigned int t = lid; t < tileLen; t += localSize) {
+        unsigned int g = groupStart + t;
+        tileA[t] = (g < N) ? hA[g] : 0.0f; // for first history signal
+        tileB[t] = (g < N) ? hB[g] : 0.0f; // for second history signal
+    }
+    // barrier: every work-item must finish writing its slice of the
+    // tile before any work-item starts reading. Without this barrier,
+    // a thread could read a tile element another thread hasn't written
+    // yet = race condition. CLK_LOCAL_MEM_FENCE syncs shared memory
+    // only (no global sync needed here).
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    unsigned int i = groupStart + lid;
+    if (i > N - M) return;
+    // distance calculation
+    float d = 0.0f;
+    for (unsigned int j = 0; j < M; ++j)
+        d += fabs(tileA[lid + j] - qA[j]) + fabs(tileB[lid + j] - qB[j]);
+
+    dst[i] = d;
+}
+
+// ====================================
+// V4a — contiguous mapping
+// each work-item now handles 4 offsets instead of 1
+#define ELEMS_PER_THREAD 4
+__kernel void pmMultiElem(
+    __global const float* hA,
+    __global const float* hB,
+    __constant     float* qA,
+    __constant     float* qB,
+    __global       float* dst,
+    const unsigned int    N,
+    const unsigned int    M)
+{
+    unsigned int tid = get_global_id(0);
+
+    #pragma unroll
+    for (unsigned int e = 0; e < ELEMS_PER_THREAD; ++e) {
+        //work item 0 handles 0,1,2,3 ; work item 2 handles 4,5,6,7,8
+        unsigned int i = tid * ELEMS_PER_THREAD + e;
+        if (i > N - M) continue;
+
+        float d = 0.0f;
+        for (unsigned int j = 0; j < M; ++j)   // large loop: leave unrolling to the compiler
+            d += fabs(hA[i + j] - qA[j]) + fabs(hB[i + j] - qB[j]);
+
+        dst[i] = d;
+    }
+}
+
+// ==================================
+// V4b: Strided Mapping
+// 
+__kernel void pmMultiElemStrided(
+    __global const float* hA,
+    __global const float* hB,
+    __constant     float* qA,
+    __constant     float* qB,
+    __global       float* dst,
+    const unsigned int    N,
+    const unsigned int    M)
+{
+    unsigned int tid = get_global_id(0);
+    unsigned int totalThreads = get_global_size(0); //total threads
+
+    for (unsigned int e = 0; e < ELEMS_PER_THREAD; ++e) {
+        // for e = 0; work item 0 handles offset 0, work item 1 handles 1...
+        unsigned int i = tid + e * totalThreads;     // strided: lanes stay contiguous
+        if (i > N - M) continue;
+
+        float d = 0.0f;
+        for (unsigned int j = 0; j < M; ++j)
+        // for j= 0, lane 0 reads hA[0+j], lane 1 reads hA[1+j], lane 2 reads hA[2+j] — stride 1, consecutive, fully coalesced
+        // when ++e, warp jumps by number of whole threads, but it stays busy, lane 0 reads hA[totalThreads + j], lane 1 reads hA[totalThreads + 1 + j]
+            d += fabs(hA[i + j] - qA[j]) + fabs(hB[i + j] - qB[j]);
+
+        dst[i] = d;
+    }
+}
+
+// =====================
+// V5 — VECTORISATION with float2 
+// use of one float2 array instead of 2 float arrays
+__kernel void pmVec2(
+    __global const float2* hAB, // 1 float2 array
+    __constant     float2* qAB, // 1 float2 array
+    __global       float*  dst,
+    const unsigned int     N,
+    const unsigned int     M)
+{
+    unsigned int i = get_global_id(0);
+    if (i > N - M) return;
+
+    float d = 0.0f;
+    for (unsigned int j = 0; j < M; ++j) {
+        float2 diff = fabs(hAB[i + j] - qAB[j]);     // both variables in one vector op
+        d += diff.x + diff.y;
+    }
+    dst[i] = d;
+}
+
+// =========================
+// V6a : memory test
+__kernel void pmMemoryOnly(
+    __global const float* hA,
+    __global const float* hB,
+    __constant     float* qA,
+    __constant     float* qB,
+    __global       float* dst,
+    const unsigned int    N,
+    const unsigned int    M)
+{
+    unsigned int i = get_global_id(0);
+    if (i > N - M) return;
+
+    float d = 0.0f;
+    for (unsigned int j = 0; j < M; ++j)
+        d += hA[i + j] + hB[i + j];          // same loads as naive, no SAD maths
+
+    dst[i] = d;
+}
+// V6b: compute test
+__kernel void pmComputeOnly(
+    __global const float* hA,
+    __global const float* hB,
+    __constant     float* qA,
+    __constant     float* qB,
+    __global       float* dst,
+    const unsigned int    N,
+    const unsigned int    M)
+{
+    unsigned int i = get_global_id(0);
+    if (i > N - M) return;
+
+    float a = hA[i];                          // one load, kept in registers
+    float b = hB[i];
+    float d = 0.0f;
+    for (unsigned int j = 0; j < M; ++j)
+        d += fabs(a - qA[j]) + fabs(b - qB[j]);   // same maths as naive, no window loads
+
+    dst[i] = d;
+}
+
+// =============================================================================
+// reduction kernel 
+// finds the minimum value in the distance array produced
+// each work group reduces its portion of the input to a single partial minimum, which
+// is later combined on the host to obtain the global minimum
+
+
+__kernel void reduceMin(
+    __global const float* src,
+    __global       float* partial,   // partial[group] = min of this group
+    const unsigned int    size)
+{       //declare array of floats in OpenCL (sh: shared arraay, 256: size of the group group)
+    __local float sh[256];
+    unsigned int gx = get_global_id(0); 
+    unsigned int lx = get_local_id(0);
+    // every thread writes in array
+    sh[lx] = (gx < size) ? src[gx] : BIG_FLOAT; // if out of bounds make it a big number so thatits removed
+    barrier(CLK_LOCAL_MEM_FENCE);
+    // tree reduction by half
+    for (unsigned int s = get_local_size(0) / 2; s >= 1; s >>= 1) {
+        // get min
+        if (lx < s) sh[lx] = fmin(sh[lx], sh[lx + s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    // sh[0] has final value
+    if (lx == 0) partial[get_group_id(0)] = sh[0];
+}
+
+// =========================================================
+// V7 — early exit
+
+
+__kernel void pmEarlyExit(
+    __global const float* hA,
+    __global const float* hB,
+    __constant     float* qA,
+    __constant     float* qB,
+    __global volatile int* best,   // 1 int: current global best distance // volatile so that it tells the compiler that this can be modified by threads
+    const unsigned int     N,
+    const unsigned int     M)
+{
+    unsigned int i = get_global_id(0);
+    if (i > N - M) return;
+
+    int bestNow = *best;            // read current global best (may be stale: that's fine)
+    float d = 0.0f;
+    bool pruned = false;
+
+    for (unsigned int j = 0; j < M; ++j) {
+        d += fabs(hA[i + j] - qA[j]) + fabs(hB[i + j] - qB[j]);
+        if (d >= (float)bestNow) { pruned = true; break; }   // cannot beat best -> stop early
+    }
+
+    if (!pruned)
+        atomic_min(best, (int)d);   // lower the shared global best (d is integer-valued)
+}
+
+// Variant with NO early exit but the SAME atomic-min output path, so the timing
+// comparison isolates the effect of the 'break' alone (everything else equal).
+__kernel void pmAtomicNoExit(
+    __global const float* hA,
+    __global const float* hB,
+    __constant     float* qA,
+    __constant     float* qB,
+    __global volatile int* best,
+    const unsigned int     N,
+    const unsigned int     M)
+{
+    unsigned int i = get_global_id(0);
+    if (i > N - M) return;
+
+    float d = 0.0f;
+    for (unsigned int j = 0; j < M; ++j)
+        d += fabs(hA[i + j] - qA[j]) + fabs(hB[i + j] - qB[j]);
+
+    atomic_min(best, (int)d);
+}
